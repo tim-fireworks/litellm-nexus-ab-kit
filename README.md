@@ -91,5 +91,6 @@ Point clients back to your original LiteLLM `model_name`, or remove the `ab-mode
 
 ## Notes
 
+- **POC starter kit:** provided as-is under the MIT License to accelerate A/B evaluations, not a supported production package.
 - To let Nexus `auto` route to Anthropic/OpenAI models under your own keys, connect Provider Keys in your Fireworks Nexus account.
 - Gateway reference: https://docs.fireworks.ai/nexus/llm-gateways
