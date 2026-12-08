@@ -1,0 +1,110 @@
+# LiteLLM A/B Kit: Current Provider (Arm A) vs Fireworks Nexus `auto` (Arm B)
+#
+# Quick setup:
+#   1. Replace the three "EDIT: Arm A" blocks below with your current provider's
+#      model + api_base (or remove api_base for LiteLLM native providers like
+#      anthropic/claude-sonnet-4-5 or openai/gpt-4o).
+#   2. Copy .env.example to .env and fill in your keys + AB_HMAC_SALT.
+#   3. Run ./run.sh
+#
+# Tested on LiteLLM Proxy OSS >= 1.111.0 (no Enterprise license required).
+
+model_list:
+  # Public alias clients call. The hook routes each session deterministically
+  # to ab-model__arm_a or ab-model__arm_b based on HMAC(AB_HMAC_SALT, session_id).
+  - model_name: ab-model
+    litellm_params:
+      # EDIT: Arm A (control - your current provider)
+      model: openai/your-current-model
+      api_base: https://api.your-provider.com/v1
+      api_key: os.environ/AB_ARM_A_KEY
+    model_info:
+      supported_endpoints:
+        - /v1/chat/completions
+        - /v1/messages
+      cache_control_ttl: true
+      extra_headers: {}
+      ab_arm: arm_a
+
+  - model_name: ab-model__arm_a
+    litellm_params:
+      # EDIT: Arm A (control - same as above)
+      model: openai/your-current-model
+      api_base: https://api.your-provider.com/v1
+      api_key: os.environ/AB_ARM_A_KEY
+    model_info:
+      supported_endpoints:
+        - /v1/chat/completions
+        - /v1/messages
+      cache_control_ttl: true
+      extra_headers: {}
+      ab_arm: arm_a
+
+  - model_name: ab-model__arm_b
+    litellm_params:
+      # Treatment: Fireworks Nexus auto (full router path required; works on
+      # both /v1/chat/completions and /v1/messages)
+      model: openai/accounts/fireworks/routers/auto
+      api_base: https://api.fireworks.ai/inference/v1
+      api_key: os.environ/NEXUS_API_KEY
+    model_info:
+      supported_endpoints:
+        - /v1/chat/completions
+        - /v1/messages
+      cache_control_ttl: true
+      extra_headers: {}
+      ab_arm: arm_b
+
+  # Direct diagnostic routes (bypass splitting; useful for smoke-testing each arm)
+  - model_name: ab-model__arm_a_direct
+    litellm_params:
+      # EDIT: Arm A (control - same as above)
+      model: openai/your-current-model
+      api_base: https://api.your-provider.com/v1
+      api_key: os.environ/AB_ARM_A_KEY
+    model_info:
+      supported_endpoints:
+        - /v1/chat/completions
+        - /v1/messages
+
+  - model_name: ab-model__arm_b_direct
+    litellm_params:
+      model: openai/accounts/fireworks/routers/auto
+      api_base: https://api.fireworks.ai/inference/v1
+      api_key: os.environ/NEXUS_API_KEY
+    model_info:
+      supported_endpoints:
+        - /v1/chat/completions
+        - /v1/messages
+
+router_settings:
+  num_retries: 0
+
+general_settings:
+  cache: false
+
+litellm_settings:
+  callbacks: abkit_litellm_hook.proxy_handler_instance
+
+# ------------------------------------------------------------------
+# Optional: Server-side split via Nexus (Path A)
+# If your Fireworks team has enabled a server-side split on your Nexus
+# router, forward 100% of traffic through LiteLLM to Nexus and set
+# AB_PATH_A=true in .env. Replace model_list and general_settings with:
+#
+# model_list:
+#   - model_name: ab-model
+#     litellm_params:
+#       model: openai/accounts/fireworks/routers/auto
+#       api_base: https://api.fireworks.ai/inference/v1
+#       api_key: os.environ/NEXUS_API_KEY
+#     model_info:
+#       supported_endpoints: ["/v1/chat/completions", "/v1/messages"]
+#
+# general_settings:
+#   cache: false
+#   forward_client_headers_to_llm_api: true
+#
+# litellm_settings:
+#   callbacks: abkit_litellm_hook.proxy_handler_instance
+# ------------------------------------------------------------------
