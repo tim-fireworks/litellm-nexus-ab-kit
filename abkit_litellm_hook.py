@@ -22,6 +22,9 @@ Behavior:
      token/cache/latency/cost fields; manifest written once per affinity.
   6. Server-side split mode (AB_PATH_A): forwards the client's User-Agent
      untouched and performs no local splitting or header stamping.
+  7. End-user identity: a client header (default x-fireworks-end-user-id) is
+     re-stamped upstream so Nexus can personalize per user; only a hash of the
+     value is written to the spend log.
 """
 from __future__ import annotations
 
@@ -48,6 +51,15 @@ AB_LOG_PATH = (os.environ.get("AB_SPEND_LOG")
 AB_MANIFEST_PATH = os.environ.get("AB_SESSION_MANIFEST",
                                   "session_manifest.jsonl")
 AB_PATH_A = os.environ.get("AB_PATH_A", "").lower() in ("1", "true", "yes")
+# End-user identity: forward the caller's user ID upstream so Nexus can
+# personalize per user. The client sends one of AB_END_USER_ID_HEADERS and the
+# hook re-stamps it as AB_END_USER_ID_UPSTREAM_HEADER for FireRouter.
+AB_FORWARD_END_USER_ID = os.environ.get(
+    "AB_FORWARD_END_USER_ID", "true").lower() in ("1", "true", "yes")
+AB_END_USER_ID_HEADERS = json.loads(os.environ.get(
+    "AB_END_USER_ID_HEADERS", '["x-fireworks-end-user-id"]'))
+AB_END_USER_ID_UPSTREAM_HEADER = os.environ.get(
+    "AB_END_USER_ID_UPSTREAM_HEADER", "x-fireworks-end-user-id")
 AB_STICKY_SOURCES = json.loads(os.environ.get("AB_STICKY_SOURCES", json.dumps([
     {"header": "x-claude-code-session-id"},
     {"header": "x-session-id"},
@@ -145,6 +157,24 @@ def _header_get(headers: dict, name: str):
         if hk.lower() == name:
             return hv
     return None
+
+
+def extract_end_user_id(headers: dict):
+    """Return the caller's end-user ID from the first configured header that
+    carries one, or None. Forwarded verbatim upstream; only a hash is logged."""
+    if not AB_FORWARD_END_USER_ID:
+        return None
+    for name in AB_END_USER_ID_HEADERS:
+        val = _header_get(headers, str(name).lower())
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def _end_user_id_hash(value):
+    if not value:
+        return None
+    return "eu_" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
 def _get(obj, key, default=None):
@@ -267,12 +297,13 @@ class ABKitHook:
         data["model"] to <alias>__<arm>, stamp experiment headers via
         data["extra_headers"]. Missing session IDs bypass to control
         unlabelled; models outside AB_MODEL_ALIAS pass through untouched.
-        In AB_PATH_A mode, forwards User-Agent only."""
+        In AB_PATH_A mode, forwards User-Agent and end-user ID only."""
         data = data or {}
         psr = data.get("proxy_server_request") or {}
         headers = psr.get("headers") or (data.get("metadata") or {}).get(
             "headers") or {}
         in_ua = _header_get(headers, "user-agent")
+        end_user_id = extract_end_user_id(headers)
 
         # unmanaged models pass through untouched, Path A included
         if data.get("model") != AB_ALIAS:
@@ -280,10 +311,14 @@ class ABKitHook:
 
         if AB_PATH_A:
             # Path A: 100% to Nexus, FireRouter splits. Only preserve the
-            # client's User-Agent; never split or stamp experiment headers.
-            if in_ua:
+            # client's User-Agent and end-user ID; never split or stamp
+            # experiment headers.
+            if in_ua or end_user_id:
                 extra = dict(data.get("extra_headers") or {})
-                extra["User-Agent"] = in_ua
+                if in_ua:
+                    extra["User-Agent"] = in_ua
+                if end_user_id:
+                    extra[AB_END_USER_ID_UPSTREAM_HEADER] = end_user_id
                 data["extra_headers"] = extra
             return data
 
@@ -297,6 +332,8 @@ class ABKitHook:
         # forward client User-Agent: LiteLLM's SDK client overwrites it
         if in_ua:
             extra["User-Agent"] = in_ua
+        if end_user_id:
+            extra[AB_END_USER_ID_UPSTREAM_HEADER] = end_user_id
         if a["enrolled"] and a["fw_session_affinity"]:
             data["model"] = f"{AB_ALIAS}__{a['arm']}"
             extra["X-Session-Affinity"] = a["fw_session_affinity"]
@@ -315,7 +352,8 @@ class ABKitHook:
 
         state = {"_ab_managed": True, "_ab_orig_model": AB_ALIAS,
                  "_ab_start_ts": time.monotonic(), "_ab_assignment": a,
-                 "_ab_client_ua": in_ua, "_ab_sticky_key": key}
+                 "_ab_client_ua": in_ua, "_ab_sticky_key": key,
+                 "_ab_end_user_id": end_user_id}
         for meta in (data.setdefault("metadata", {}),
                      data.setdefault("litellm_metadata", {})):
             meta.update(state)
@@ -347,17 +385,24 @@ class ABKitHook:
 
         in_ua = _header_get(headers, "user-agent") \
             or meta.get("_ab_client_ua")
+        end_user_id = extract_end_user_id(headers) \
+            or meta.get("_ab_end_user_id")
 
         if AB_PATH_A:
-            # Path A: forward the client User-Agent only; never stamp
-            # experiment headers or write the manifest here.
+            # Path A: forward the client User-Agent and end-user ID only;
+            # never stamp experiment headers or write the manifest here.
+            rd_extra = dict(request_data.get("extra_headers") or {})
+            kw_extra = dict(kwargs.get("extra_headers") or {})
             if in_ua:
-                rd_extra = dict(request_data.get("extra_headers") or {})
                 rd_extra["User-Agent"] = in_ua
+                kw_extra["User-Agent"] = in_ua
+            if end_user_id:
+                rd_extra[AB_END_USER_ID_UPSTREAM_HEADER] = end_user_id
+                kw_extra[AB_END_USER_ID_UPSTREAM_HEADER] = end_user_id
+            if rd_extra:
                 request_data["extra_headers"] = rd_extra
                 kwargs["request_data"] = request_data
-                kw_extra = dict(kwargs.get("extra_headers") or {})
-                kw_extra["User-Agent"] = in_ua
+            if kw_extra:
                 kwargs["extra_headers"] = kw_extra
             return kwargs
         key = extract_sticky_key(headers, body)
@@ -426,6 +471,8 @@ class ABKitHook:
                     merged[k] = v
         if in_ua:
             merged["User-Agent"] = in_ua
+        if end_user_id:
+            merged[AB_END_USER_ID_UPSTREAM_HEADER] = end_user_id
         # Only stamp experiment headers for enrolled sessions.
         if a["enrolled"] and a["fw_session_affinity"]:
             merged.setdefault("X-Session-Affinity", a["fw_session_affinity"])
@@ -441,6 +488,8 @@ class ABKitHook:
             kw_extra.setdefault(k, v)
         if in_ua:
             kw_extra["User-Agent"] = in_ua
+        if end_user_id:
+            kw_extra[AB_END_USER_ID_UPSTREAM_HEADER] = end_user_id
         kwargs["extra_headers"] = kw_extra
 
         if not a["enrolled"]:
@@ -463,6 +512,7 @@ class ABKitHook:
                 "_ab_managed": True,
                 "_ab_start_ts": meta.get("_ab_start_ts") or time.monotonic(),
                 "_ab_assignment": a,
+                "_ab_end_user_id": end_user_id,
             })
         return kwargs
 
@@ -490,6 +540,7 @@ class ABKitHook:
         a = meta.get("_ab_assignment") or state.get("_ab_assignment")
         if a is None:
             return  # unmanaged call: nothing to log
+        end_user_id = meta.get("_ab_end_user_id") or state.get("_ab_end_user_id")
 
         start_ts = meta.get("_ab_start_ts") or state.get("_ab_start_ts")
         latency_ms = None
@@ -531,6 +582,8 @@ class ABKitHook:
             "bypass_reason": a["bypass_reason"],
             "session_hash": a["session_hash"],
             "fw_session_affinity": a["fw_session_affinity"],
+            # hash only: never write the caller's raw end-user ID to disk
+            "end_user_id_hash": _end_user_id_hash(end_user_id),
             "upstream_model": _get(response, "model"),
             "prompt_tokens": usage["prompt_tokens"],
             "completion_tokens": usage["completion_tokens"],

@@ -74,7 +74,24 @@ With the proxy running:
 
 This checks multi-turn requests, verifies no arm-leaking headers are returned, confirms missing-session fallback, and verifies zero arm flips in `session_manifest.jsonl`.
 
-## 6. Inspect logs and tune the split
+## 6. Pass your end users' IDs
+
+Nexus can personalize per user when the gateway forwards the caller's user ID. Send it on each request in `x-fireworks-end-user-id`; the hook re-stamps it upstream as the same header.
+
+```bash
+curl http://localhost:4000/v1/chat/completions \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  -H "x-session-id: sess-1234" \
+  -H "x-fireworks-end-user-id: user-1234" \
+  -d '{"model":"ab-model","messages":[{"role":"user","content":"hi"}]}'
+```
+
+- If your app already uses a different header, list it in `AB_END_USER_ID_HEADERS` (JSON array, first match wins) and the hook will read it instead.
+- The raw ID is sent upstream to Nexus only. The spend log records `end_user_id_hash`, never the raw value.
+- Set `AB_FORWARD_END_USER_ID=false` to disable forwarding entirely.
+- This works in both modes: Path B (local split) and Path A (Nexus server-side split).
+
+## 7. Inspect logs and tune the split
 
 Two JSONL files are written on the gateway:
 - `session_manifest.jsonl`: one row per enrolled session (`fw_session_affinity`, `session_hash`, `arm`, `experiment_id`). Use `fw_session_affinity` to join 1:1 with Fireworks usage/billing records (`session_id`).
